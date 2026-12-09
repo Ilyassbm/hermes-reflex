@@ -1,0 +1,3 @@
+name: hermes-reflex
+version: 0.1.0
+description: "Autonomous reflexes and self-scheduled intentions for Hermes agents: 0-token local Behavior Tree, time/event intentions, anti-loop protection, and hard authority boundaries without dollar-budget configuration."
