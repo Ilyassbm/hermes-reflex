@@ -9,17 +9,21 @@
 ## Repository Layout
 
 - `plugin.yaml` — Hermes plugin manifest.
-- `__init__.py` — Plugin entrypoint `register(ctx)` wiring hooks (`pre_gateway_dispatch`, `gateway_platform_event`, `post_tool_call`, `pre_tool_call`, `on_session_end`), prompt section, idle `prune` task, LLM tools, RPC endpoints, and intention scheduler daemon.
-- `reflex/models.py` — Dataclasses (`ReflexRule`, `Intention`, `ReflexEvent`, `TreeDecision`, `AuditEntry`).
-- `reflex/store.py` — Thread-safe, per-profile atomic JSON persistence (`reactions.json`, `intentions.json`, `state.json`, `audit.json`) + built-in default rules.
-- `reflex/tree.py` — 0-token Behavior Tree matcher and priority evaluator.
-- `reflex/intentions.py` — Intention CRUD, event matcher, due collector, prompt summary renderer, and 15s daemon scheduler.
-- `reflex/authority.py` — `TurnTracker` (`owner` / `proactive` / `external`) and fail-closed `AuthorityGuard` for `pre_tool_call`.
+- `__init__.py` — Plugin entrypoint `register(ctx)` wiring hooks (`pre_gateway_dispatch`, `gateway_platform_event`, `pre_approval_request`, `on_room_member_activity`, `post_tool_call`, `pre_tool_call`, `on_session_open`, `on_session_end`), prompt section, idle `prune` task, LLM tools, RPC endpoints, and hot-reload-safe intention scheduler daemon.
+- `reflex/models.py` — Dataclasses (`ReflexRule`, `Intention`, `ReflexEvent`, `TreeDecision`, `AuditEntry`, `AuthorityPolicy`, `RuleSuggestion`).
+- `reflex/store.py` — Thread-safe, per-profile atomic JSON persistence (`reactions.json`, `intentions.json`, `state.json`, `audit.json`, `authority.json`, `suggestions.json`, `check-state.json`, `coalesce-buffer.json`), optional Git snapshots of `reactions.json`, and built-in default rules.
+- `reflex/tree.py` — 0-token Behavior Tree matcher and priority evaluator (`ignore`, `notify`, `annotate`, `coalesce`, `check`, `wake`).
+- `reflex/checks.py` — 0-token local probes (`http`, `file`, safe read-only `cmd`) with fingerprint-diff wakeup gating.
+- `reflex/coalescer.py` — Event coalescing buffer emitting grouped digests on count or age thresholds.
+- `reflex/suggestions.py` — Audit-driven rule suggestion analyzer (never auto-enabled; owner approves/dismisses in Desktop UI).
+- `reflex/intentions.py` — One-shot & recurring intention CRUD (`repeat_every_minutes`, `max_runs`, `until_event`, `expires_at`), event matcher, due collector, prompt summary renderer, and hot-reload-safe daemon scheduler.
+- `reflex/authority.py` — `TurnTracker` (`owner` / `proactive` / `external`) and fail-closed `AuthorityGuard` with per-bot `AuthorityPolicy` overrides for `pre_tool_call`.
 - `reflex/limiter.py` — Deterministic anti-loop guard (per-key dedupe cooldown + rolling wakeups/hour cap).
 - `reflex/tools.py` — LLM tools (`leave_intention`, `list_intentions`, `cancel_intention`, `reflex_rule`).
-- `reflex/rpc.py` — JSON-RPC handlers (`plugin.hermes-reflex.*`).
-- `desktop/plugin.js` — SDK-only monochrome React companion workspace (Mire-compatible).
+- `reflex/rpc.py` — JSON-RPC handlers (`plugin.hermes-reflex.*` including `tree.simulate`, `authority.get/set`, `suggestions.*`, `coalesce.flush`, `checks.run`).
+- `desktop/plugin.js` — SDK-only monochrome React companion workspace (Mire-compatible) with multi-bot selector, `Pause all`, inline rule editor, dry-run simulator, Authority tab, Suggestions banner, and Activity filters.
 - `scripts/install.sh` — Local symlink/copy installer and plugin enabler.
+- `scripts/deploy-remote.sh` — 1-command local + remote deployment preserving live `state.json`.
 - `tests/` — Standard-library `unittest` suite covering tree, intentions, authority, limiter, and end-to-end plugin registration.
 
 ## Essential Commands

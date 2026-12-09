@@ -1,15 +1,16 @@
 """hermes-reflex — Hermes plugin entrypoint (register(ctx)).
 
-Brings three core autonomy primitives from The Harness natively to Hermes:
-  1. 0-token local Behavior Tree (reactions.json) evaluated before waking the LLM.
-  2. Self-scheduled intentions (intentions.json) with time & event wakeups.
-  3. Deterministic anti-loop protection & hard pre_tool_call authority boundaries
-     (zero dollar-budget configuration).
+Autonomy primitives natively integrated into Hermes v1.0.0:
+  1. 0-token local Behavior Tree (reactions.json) with ignore/annotate/notify/wake/coalesce/check.
+  2. Self-scheduled intentions (one-shot & recurring, time & event, until_event stop condition).
+  3. Deterministic anti-loop protection & per-bot configurable pre_tool_call authority boundaries.
+  4. Audit-driven rule suggestions (never auto-enabled) + multi-bot JSON-RPC for Desktop UI.
 """
 
 from __future__ import annotations
 
 import atexit
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from typing import Any
 from .reflex import (
     AntiLoopLimiter,
     AuthorityGuard,
+    EventCoalescer,
     Intention,
     IntentionManager,
     IntentionScheduler,
@@ -24,6 +26,8 @@ from .reflex import (
     ReflexStore,
     TurnTracker,
     evaluate_tree,
+    generate_rule_suggestions,
+    run_local_check,
 )
 from .reflex.rpc import register_reflex_rpc
 from .reflex.tools import register_reflex_tools
@@ -71,6 +75,36 @@ def _extract_event_from_dispatch(kwargs: dict[str, Any]) -> ReflexEvent:
     )
 
 
+def _detect_tool_error(kwargs: dict[str, Any]) -> str:
+    """Detect tool failures across all Hermes post_tool_call payload shapes."""
+    err = kwargs.get("error")
+    if err:
+        return str(err)[:300]
+    status = str(kwargs.get("status") or "").strip().lower()
+    result = kwargs.get("result")
+    if status in {"error", "failed", "timeout"}:
+        return str(result or status)[:300]
+    if isinstance(result, dict):
+        if (result.get("ok") is False or str(result.get("status") or "").lower() in {"error", "failed"}) and result.get("error"):
+            return str(result.get("error"))[:300]
+        if result.get("error") and not result.get("ok", True):
+            return str(result.get("error"))[:300]
+    if isinstance(result, str):
+        stripped = result.strip()
+        if stripped.startswith(("Error:", "ERROR:", "Traceback (most recent call last):")):
+            return stripped[:300]
+        if stripped.startswith("{") and '"error"' in stripped[:160]:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and parsed.get("error") and (
+                    parsed.get("ok") is False or str(parsed.get("status") or "").lower() in {"error", "failed"}
+                ):
+                    return str(parsed["error"])[:300]
+            except Exception:
+                pass
+    return ""
+
+
 def register(ctx: Any) -> None:
     """Register hermes-reflex hooks, tools, RPC endpoints, prompt section, and daemon."""
     data_dir = _resolve_data_dir(ctx)
@@ -79,8 +113,12 @@ def register(ctx: Any) -> None:
 
     intentions = IntentionManager(store)
     limiter = AntiLoopLimiter(max_wakeups_per_hour=st["max_wakeups_per_hour"])
+    coalescer = EventCoalescer(store)
     tracker = TurnTracker()
-    guard = AuthorityGuard(tracker)
+    guard = AuthorityGuard(tracker, store=store)
+
+    def _resolve_target_session(explicit: str = "") -> str:
+        return str(explicit or "").strip() or _current_session_key() or store.get_last_session_key()
 
     def _dispatch_proactive_wake(
         prompt: str,
@@ -105,7 +143,7 @@ def register(ctx: Any) -> None:
             store.append_audit("cooldown", f"Suppressed wakeup: {lim_reason}", detail=prompt[:240], session_key=session_key)
             return {"ok": False, "status": "cooldown", "reason": lim_reason}
 
-        target_key = session_key or _current_session_key()
+        target_key = _resolve_target_session(session_key)
         if target_key:
             tracker.mark(target_key, "proactive")
 
@@ -136,8 +174,9 @@ def register(ctx: Any) -> None:
         if not force and mode == "off":
             return {"ok": False, "status": "off"}
 
+        run_info = f" (run {item.run_count + 1}/{item.max_runs})" if item.repeat_every_minutes else ""
         prompt_lines = [
-            f"[hermes-reflex proactive intention · {item.id}]",
+            f"[hermes-reflex proactive intention · {item.id}{run_info}]",
             f"Goal: {item.goal}",
         ]
         if item.context:
@@ -159,8 +198,32 @@ def register(ctx: Any) -> None:
             intentions.mark_triggered(item.id, reason=f"{trigger_reason}:{res.get('status')}")
         return res
 
+    def _flush_coalescer(force: bool = False) -> dict[str, Any]:
+        batch = coalescer.flush_if_ready(force=force)
+        if not batch:
+            return {"ok": True, "flushed": 0}
+        res = _dispatch_proactive_wake(
+            batch["prompt"],
+            session_key=batch["session_key"],
+            dedupe_key="coalesce:digest",
+            reason=f"coalesce:{batch['count']}",
+            force_on=force,
+        )
+        return {"ok": bool(res.get("ok")), "flushed": batch["count"], "status": res.get("status")}
+
     def _evaluate_and_react(event: ReflexEvent) -> dict[str, Any] | None:
-        # 1. Check event-driven intentions first
+        if event.session_key and not event.is_self:
+            store.set_last_session_key(event.session_key)
+
+        # 0. Check until_event stop conditions on pending recurring intentions
+        for done in intentions.check_until_event(event):
+            store.append_audit(
+                "intention",
+                f"Auto-completed intention via until_event: {done.goal[:100]}",
+                session_key=done.session_key,
+            )
+
+        # 1. Check event-driven intentions
         for item in intentions.match_event(event):
             _trigger_intention(item, trigger_reason=f"event:{event.source}:{event.event_type}")
 
@@ -199,6 +262,39 @@ def register(ctx: Any) -> None:
                 return {"action": "skip", "reason": decision.note or decision.rule_name}
             return None
 
+        if decision.action == "coalesce":
+            cnt = coalescer.push(event, rule_name=decision.rule_name)
+            store.append_audit(
+                "coalesce",
+                f"Buffered event ({cnt}/{coalescer.max_events}): {decision.rule_name}",
+                detail=event.text[:220],
+                rule_id=decision.rule_id,
+                session_key=event.session_key,
+            )
+            if cnt >= coalescer.max_events:
+                _flush_coalescer(False)
+            if mode == "on" and event.event_type == "message":
+                return {"action": "skip", "reason": f"coalesced by {decision.rule_name}"}
+            return None
+
+        if decision.action == "check" and decision.check:
+            chk = run_local_check(decision.rule_id, decision.check, store)
+            store.append_audit(
+                "check",
+                f"0-token check ({'wake' if chk.should_wake else 'quiet'}): {chk.summary}",
+                detail=chk.detail[:260],
+                rule_id=decision.rule_id,
+                session_key=event.session_key,
+            )
+            if chk.should_wake:
+                _dispatch_proactive_wake(
+                    f"[hermes-reflex 0-token check triggered · {decision.rule_name}]\n{chk.summary}\n{chk.detail}",
+                    session_key=event.session_key,
+                    dedupe_key=f"check:{decision.rule_id}:{chk.fingerprint}",
+                    reason=f"check:{decision.rule_name}",
+                )
+            return None
+
         if decision.action == "annotate":
             note = decision.note or decision.rule_name
             store.append_audit("observe", f"Annotated via {decision.rule_name}", rule_id=decision.rule_id, session_key=event.session_key)
@@ -207,10 +303,13 @@ def register(ctx: Any) -> None:
             return None
 
         if decision.action == "notify":
+            detail_text = event.text or decision.note
+            if decision.note and event.text:
+                detail_text = f"{event.text} ({decision.note})"
             store.append_audit(
                 "notify",
                 f"Reflex alert: {decision.rule_name}",
-                detail=(decision.note or event.text)[:300],
+                detail=detail_text[:300],
                 rule_id=decision.rule_id,
                 session_key=event.session_key,
             )
@@ -241,7 +340,6 @@ def register(ctx: Any) -> None:
     # ── Lifecycle Hooks ─────────────────────────────────────────────────────
     def on_pre_gateway_dispatch(**kwargs: Any) -> dict[str, Any] | None:
         ev = _extract_event_from_dispatch(kwargs)
-        # Direct owner messages reset proactive authority back to owner
         if ev.session_key and not ev.is_self:
             tracker.clear(ev.session_key)
         return _evaluate_and_react(ev)
@@ -256,19 +354,46 @@ def register(ctx: Any) -> None:
         )
         _evaluate_and_react(ev)
 
+    def on_pre_approval_request(**kwargs: Any) -> None:
+        cmd = str(kwargs.get("command") or "")
+        desc = str(kwargs.get("description") or "Action awaiting approval")
+        ev = ReflexEvent(
+            source="approval",
+            event_type="approval",
+            text=f"{desc}: {cmd}".strip(": "),
+            payload={
+                "command": cmd,
+                "description": desc,
+                "pattern_key": str(kwargs.get("pattern_key") or ""),
+            },
+            session_key=str(kwargs.get("session_key") or _current_session_key()),
+        )
+        _evaluate_and_react(ev)
+
+    def on_room_member_activity(**kwargs: Any) -> None:
+        kind = str(kwargs.get("kind") or "room_activity")
+        payload = kwargs.get("payload") if isinstance(kwargs.get("payload"), dict) else {}
+        text = str(payload.get("summary") or payload.get("text") or kind)
+        ev = ReflexEvent(
+            source="room",
+            event_type="room_activity",
+            text=text[:300],
+            payload={"kind": kind, **payload},
+            session_key=str(kwargs.get("session_key") or ""),
+            sender=str(kwargs.get("member_id") or kwargs.get("profile_name") or ""),
+        )
+        _evaluate_and_react(ev)
+
     def on_post_tool_call(**kwargs: Any) -> None:
-        err = kwargs.get("error")
-        result = kwargs.get("result")
-        failed = bool(err) or (isinstance(result, dict) and result.get("ok") is False and result.get("error"))
-        if not failed:
+        err_msg = _detect_tool_error(kwargs)
+        if not err_msg:
             return
         tool_name = str(kwargs.get("tool_name") or kwargs.get("name") or "tool")
-        msg = str(err or (result.get("error") if isinstance(result, dict) else ""))
         ev = ReflexEvent(
             source="tool",
             event_type="tool_error",
-            text=f"{tool_name}: {msg[:300]}",
-            payload={"tool": tool_name, "error": msg[:300]},
+            text=f"{tool_name}: {err_msg}",
+            payload={"tool": tool_name, "error": err_msg},
             session_key=str(kwargs.get("session_key") or _current_session_key()),
         )
         _evaluate_and_react(ev)
@@ -285,7 +410,18 @@ def register(ctx: Any) -> None:
                 detail=verdict.get("message", ""),
                 session_key=skey,
             )
+            emit = getattr(ctx, "emit_to_session", None)
+            if callable(emit) and skey:
+                try:
+                    emit(skey, "authority_blocked", {"tool": tool_name, "message": verdict.get("message", "")})
+                except Exception:
+                    pass
         return verdict
+
+    def on_session_open(**kwargs: Any) -> None:
+        skey = str(kwargs.get("session_key") or kwargs.get("session_id") or "")
+        if skey:
+            store.set_last_session_key(skey)
 
     def on_session_end(**kwargs: Any) -> None:
         skey = str(kwargs.get("session_key") or kwargs.get("session_id") or "")
@@ -294,8 +430,11 @@ def register(ctx: Any) -> None:
 
     ctx.register_hook("pre_gateway_dispatch", on_pre_gateway_dispatch)
     ctx.register_hook("gateway_platform_event", on_gateway_platform_event)
+    ctx.register_hook("pre_approval_request", on_pre_approval_request)
+    ctx.register_hook("on_room_member_activity", on_room_member_activity)
     ctx.register_hook("post_tool_call", on_post_tool_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
+    ctx.register_hook("on_session_open", on_session_open)
     ctx.register_hook("on_session_end", on_session_end)
 
     # ── System Prompt Section (compact active-intentions context) ───────────
@@ -304,7 +443,10 @@ def register(ctx: Any) -> None:
         if mode == "off":
             return ""
         summary = intentions.render_prompt_summary()
-        header = f"Reflex autonomy mode: {mode}. Use leave_intention to schedule follow-ups instead of asking the user to remind you."
+        header = (
+            f"Reflex autonomy mode: {mode}. Use leave_intention for one-shot or recurring follow-ups "
+            "(supports repeat_every_minutes, on_event, until_event)."
+        )
         return f"{header}\n{summary}" if summary else header
 
     if hasattr(ctx, "register_system_prompt_section"):
@@ -316,19 +458,29 @@ def register(ctx: Any) -> None:
         )
 
     # ── LLM Tools & Desktop RPC ─────────────────────────────────────────────
-    register_reflex_tools(ctx, store, intentions, _current_session_key)
+    register_reflex_tools(ctx, store, intentions, _resolve_target_session)
     if hasattr(ctx, "register_rpc"):
-        register_reflex_rpc(ctx, store, intentions, limiter, _trigger_intention)
+        register_reflex_rpc(ctx, store, intentions, limiter, coalescer, _trigger_intention, _flush_coalescer)
 
-    # ── Idle Housekeeping Task + Lightweight Intention Scheduler ────────────
+    # ── Idle Housekeeping + Pattern Suggestions ─────────────────────────────
     if hasattr(ctx, "register_idle_task"):
+        def _idle_housekeeping(_run: Any) -> str:
+            pruned = store.prune()
+            sugs = generate_rule_suggestions(store)
+            return f"Pruned={pruned}, new_suggestions={len(sugs)}"
+
         ctx.register_idle_task(
             "prune",
-            lambda _run: f"Pruned: {store.prune()}",
+            _idle_housekeeping,
             interval_hours=6.0,
             min_idle_hours=0.25,
         )
 
-    scheduler = IntentionScheduler(intentions, lambda item: _trigger_intention(item, "due"), poll_interval_s=15.0)
+    scheduler = IntentionScheduler(
+        intentions,
+        lambda item: _trigger_intention(item, "due"),
+        on_tick=lambda: _flush_coalescer(False),
+        poll_interval_s=15.0,
+    )
     scheduler.start()
     atexit.register(scheduler.stop)

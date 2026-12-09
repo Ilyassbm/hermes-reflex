@@ -136,6 +136,7 @@ def evaluate_tree(
             rule_name=rule.name,
             note=rule.note,
             reason=f"matched rule {rule.name}",
+            check=rule.check,
         )
 
     return TreeDecision(matched=False, action="pass", reason="no rule matched")

@@ -1,21 +1,32 @@
-"""Atomic JSON persistence per bot profile for reactions, intentions, mode, and audit log."""
+"""Atomic JSON persistence per bot profile for reactions, intentions, authority, suggestions, and audit."""
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
 
-from .models import AuditEntry, Intention, ReflexMode, ReflexRule, VALID_MODES, new_id, now_ts
+from .models import (
+    AuditEntry,
+    AuthorityPolicy,
+    Intention,
+    ReflexMode,
+    ReflexRule,
+    RuleSuggestion,
+    VALID_MODES,
+    new_id,
+    now_ts,
+)
 
-MAX_AUDIT_ENTRIES = 200
-MAX_INTENTIONS = 120
+MAX_AUDIT_ENTRIES = 250
+MAX_INTENTIONS = 150
 
 
 def default_builtin_rules() -> list[ReflexRule]:
-    """Three built-in reflex rules (toggleable, never deleted) modeled after The Harness."""
+    """Built-in reflex rules (toggleable, never deleted) modeled after The Harness."""
     return [
         ReflexRule(
             id="builtin_mentioned",
@@ -54,7 +65,7 @@ def default_builtin_rules() -> list[ReflexRule]:
 
 
 class ReflexStore:
-    """Thread-safe, profile-scoped JSON store with atomic writes."""
+    """Thread-safe, profile-scoped JSON store with atomic writes and optional Git history."""
 
     def __init__(self, data_dir: Path, *, default_mode: ReflexMode = "observe") -> None:
         self.data_dir = Path(data_dir)
@@ -78,6 +89,22 @@ class ReflexStore:
     @property
     def audit_path(self) -> Path:
         return self.data_dir / "audit.json"
+
+    @property
+    def authority_path(self) -> Path:
+        return self.data_dir / "authority.json"
+
+    @property
+    def suggestions_path(self) -> Path:
+        return self.data_dir / "suggestions.json"
+
+    @property
+    def check_state_path(self) -> Path:
+        return self.data_dir / "check-state.json"
+
+    @property
+    def buffer_path(self) -> Path:
+        return self.data_dir / "coalesce-buffer.json"
 
     def _read_json(self, path: Path, fallback: Any) -> Any:
         try:
@@ -105,13 +132,40 @@ class ReflexStore:
                     {
                         "mode": self.default_mode,
                         "max_wakeups_per_hour": 12,
+                        "last_session_key": "",
                         "updated_at": now_ts(),
                     },
                 )
             if not self.audit_path.exists():
                 self._write_json(self.audit_path, [])
+            if not self.authority_path.exists():
+                self._write_json(self.authority_path, AuthorityPolicy().to_dict())
+            if not self.suggestions_path.exists():
+                self._write_json(self.suggestions_path, [])
 
-    # ── State / Mode ────────────────────────────────────────────────────────
+    def _git_snapshot_reactions(self, message: str) -> None:
+        """If data_dir is a git repository, commit reactions.json for auditability (best-effort)."""
+        if not (self.data_dir / ".git").exists():
+            return
+        try:
+            subprocess.run(
+                ["git", "add", "reactions.json"],
+                cwd=str(self.data_dir),
+                check=False,
+                capture_output=True,
+                timeout=3,
+            )
+            subprocess.run(
+                ["git", "commit", "-m", message, "--quiet"],
+                cwd=str(self.data_dir),
+                check=False,
+                capture_output=True,
+                timeout=3,
+            )
+        except Exception:
+            pass
+
+    # ── State / Mode / Last Active Session ──────────────────────────────────
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             raw = self._read_json(self.state_path, {})
@@ -126,6 +180,7 @@ class ReflexStore:
             return {
                 "mode": mode,
                 "max_wakeups_per_hour": max_wph,
+                "last_session_key": str(raw.get("last_session_key") or ""),
                 "updated_at": float(raw.get("updated_at") or 0.0),
             }
 
@@ -152,12 +207,26 @@ class ReflexStore:
             self._write_json(self.state_path, st)
             return val
 
+    def set_last_session_key(self, session_key: str) -> None:
+        clean = str(session_key or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            st = self.get_state()
+            if st.get("last_session_key") == clean:
+                return
+            st["last_session_key"] = clean
+            st["updated_at"] = now_ts()
+            self._write_json(self.state_path, st)
+
+    def get_last_session_key(self) -> str:
+        return str(self.get_state().get("last_session_key") or "")
+
     # ── Behavior Tree Rules ─────────────────────────────────────────────────
     def load_rules(self) -> list[ReflexRule]:
         with self._lock:
             raw = self._read_json(self.reactions_path, [])
             rules = [ReflexRule.from_dict(r) for r in raw if isinstance(r, dict)]
-            # Ensure built-in rules always exist
             existing_ids = {r.id for r in rules}
             missing = [b for b in default_builtin_rules() if b.id not in existing_ids]
             if missing:
@@ -166,10 +235,12 @@ class ReflexStore:
             rules.sort(key=lambda r: (r.priority, r.id))
             return rules
 
-    def save_rules(self, rules: list[ReflexRule]) -> list[ReflexRule]:
+    def save_rules(self, rules: list[ReflexRule], *, commit_msg: str = "") -> list[ReflexRule]:
         with self._lock:
             ordered = sorted(rules, key=lambda r: (r.priority, r.id))
             self._write_json(self.reactions_path, [r.to_dict() for r in ordered])
+            if commit_msg:
+                self._git_snapshot_reactions(commit_msg)
             return ordered
 
     def upsert_rule(self, rule: ReflexRule) -> ReflexRule:
@@ -178,7 +249,6 @@ class ReflexStore:
             replaced = False
             for idx, existing in enumerate(rules):
                 if existing.id == rule.id:
-                    # Preserve builtin flag and hit telemetry when editing
                     rule.builtin = existing.builtin
                     if rule.hit_count == 0:
                         rule.hit_count = existing.hit_count
@@ -189,7 +259,7 @@ class ReflexStore:
                     break
             if not replaced:
                 rules.append(rule)
-            self.save_rules(rules)
+            self.save_rules(rules, commit_msg=f"reflex: upsert {rule.name}")
             return rule
 
     def toggle_rule(self, rule_id: str, enabled: bool) -> ReflexRule | None:
@@ -198,7 +268,7 @@ class ReflexStore:
             for r in rules:
                 if r.id == rule_id:
                     r.enabled = bool(enabled)
-                    self.save_rules(rules)
+                    self.save_rules(rules, commit_msg=f"reflex: {'enable' if enabled else 'disable'} {r.name}")
                     return r
             return None
 
@@ -215,7 +285,7 @@ class ReflexStore:
                     continue
                 kept.append(r)
             if removed:
-                self.save_rules(kept)
+                self.save_rules(kept, commit_msg=f"reflex: delete {rule_id}")
             return removed
 
     def record_rule_hit(self, rule_id: str, at: float | None = None) -> None:
@@ -240,6 +310,52 @@ class ReflexStore:
             trimmed = items[-MAX_INTENTIONS:]
             self._write_json(self.intentions_path, [i.to_dict() for i in trimmed])
             return trimmed
+
+    # ── Per-Bot Authority Policy ────────────────────────────────────────────
+    def load_authority_policy(self) -> AuthorityPolicy:
+        with self._lock:
+            raw = self._read_json(self.authority_path, {})
+            return AuthorityPolicy.from_dict(raw)
+
+    def save_authority_policy(self, policy: AuthorityPolicy) -> AuthorityPolicy:
+        with self._lock:
+            self._write_json(self.authority_path, policy.to_dict())
+            return policy
+
+    # ── Rule Suggestions (V2 Auto-Learning) ─────────────────────────────────
+    def load_suggestions(self, *, status: str = "all") -> list[RuleSuggestion]:
+        with self._lock:
+            raw = self._read_json(self.suggestions_path, [])
+            items = [RuleSuggestion.from_dict(x) for x in raw if isinstance(x, dict)]
+        if status != "all":
+            items = [s for s in items if s.status == status]
+        items.sort(key=lambda s: s.created_at, reverse=True)
+        return items
+
+    def save_suggestions(self, items: list[RuleSuggestion]) -> list[RuleSuggestion]:
+        with self._lock:
+            trimmed = items[-40:]
+            self._write_json(self.suggestions_path, [s.to_dict() for s in trimmed])
+            return trimmed
+
+    # ── 0-Token Check State & Coalesce Buffer ───────────────────────────────
+    def load_check_state(self) -> dict[str, Any]:
+        with self._lock:
+            raw = self._read_json(self.check_state_path, {})
+            return raw if isinstance(raw, dict) else {}
+
+    def save_check_state(self, data: dict[str, Any]) -> None:
+        with self._lock:
+            self._write_json(self.check_state_path, data)
+
+    def load_buffer(self) -> list[dict[str, Any]]:
+        with self._lock:
+            raw = self._read_json(self.buffer_path, [])
+            return raw if isinstance(raw, list) else []
+
+    def save_buffer(self, items: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._write_json(self.buffer_path, items[-100:])
 
     # ── Audit Log ───────────────────────────────────────────────────────────
     def append_audit(
@@ -269,15 +385,16 @@ class ReflexStore:
             self._write_json(self.audit_path, [e.to_dict() for e in entries])
         return entry
 
-    def load_audit(self, limit: int = 60) -> list[AuditEntry]:
+    def load_audit(self, limit: int = 60, *, kind: str = "all") -> list[AuditEntry]:
         with self._lock:
             raw = self._read_json(self.audit_path, [])
             entries = [AuditEntry.from_dict(x) for x in raw if isinstance(x, dict)]
-            entries.sort(key=lambda e: e.at, reverse=True)
-            return entries[: max(1, int(limit))]
+        if kind and kind != "all":
+            entries = [e for e in entries if e.kind == kind]
+        entries.sort(key=lambda e: e.at, reverse=True)
+        return entries[: max(1, int(limit))]
 
     def prune(self, *, max_age_seconds: float = 7 * 86400) -> dict[str, int]:
-        """Drop old completed/cancelled intentions and stale audit entries."""
         cutoff = now_ts() - max_age_seconds
         with self._lock:
             intentions = self.load_intentions()

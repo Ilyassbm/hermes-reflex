@@ -41,15 +41,25 @@ def register_reflex_tools(
             goal = str(args.get("goal") or "").strip()
             due_in = args.get("due_in_minutes")
             due_at = _parse_due_at(args.get("due_at"))
+            rep = args.get("repeat_every_minutes")
+            max_runs = args.get("max_runs")
+            expires_in = args.get("expires_in_minutes")
             on_event = args.get("on_event")
+            until_event = args.get("until_event")
             if isinstance(on_event, str) and on_event.strip():
                 on_event = json.loads(on_event)
+            if isinstance(until_event, str) and until_event.strip():
+                until_event = json.loads(until_event)
             skey = str(args.get("session_key") or "").strip() or resolve_session_key()
             item = intentions.leave(
                 goal,
                 due_in_minutes=float(due_in) if due_in is not None else None,
                 due_at=due_at,
                 on_event=on_event if isinstance(on_event, dict) else None,
+                repeat_every_minutes=float(rep) if rep is not None else None,
+                max_runs=int(max_runs) if max_runs is not None else (6 if rep is not None else 1),
+                until_event=until_event if isinstance(until_event, dict) else None,
+                expires_in_minutes=float(expires_in) if expires_in is not None else None,
                 session_key=skey,
                 dedupe_key=str(args.get("dedupe_key") or ""),
                 context=str(args.get("context") or ""),
@@ -57,7 +67,7 @@ def register_reflex_tools(
             store.append_audit(
                 "intention",
                 f"Scheduled intention: {item.goal[:120]}",
-                detail=f"id={item.id} due_at={item.due_at} on_event={bool(item.on_event)}",
+                detail=f"id={item.id} due_at={item.due_at} repeat={item.repeat_every_minutes} on_event={bool(item.on_event)}",
                 session_key=item.session_key,
             )
             return json.dumps({"ok": True, "intention": item.to_dict()}, ensure_ascii=False)
@@ -86,8 +96,11 @@ def register_reflex_tools(
                 return json.dumps({"ok": True, "mode": store.get_mode(), "rules": rules}, ensure_ascii=False)
             if op == "upsert":
                 when = args.get("when")
+                check = args.get("check")
                 if isinstance(when, str) and when.strip():
                     when = json.loads(when)
+                if isinstance(check, str) and check.strip():
+                    check = json.loads(check)
                 rule = ReflexRule.from_dict(
                     {
                         "id": args.get("id") or new_id("rule"),
@@ -96,6 +109,7 @@ def register_reflex_tools(
                         "enabled": args.get("enabled", True),
                         "priority": args.get("priority", 100),
                         "when": when if isinstance(when, dict) else {},
+                        "check": check if isinstance(check, dict) else None,
                         "note": args.get("note") or "",
                         "cooldown_s": args.get("cooldown_s", 60),
                     }
@@ -121,19 +135,20 @@ def register_reflex_tools(
         name="leave_intention",
         toolset="reflex",
         description=(
-            "Schedule a proactive follow-up for yourself by time (due_in_minutes / due_at) "
-            "or by incoming event condition (on_event). Replaces ad-hoc polling."
+            "Schedule a proactive one-shot or recurring follow-up for yourself by time "
+            "(due_in_minutes / due_at / repeat_every_minutes) or by incoming event (on_event / until_event)."
         ),
         schema={
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "Clear instruction for what to check or do when woken."},
-                "due_in_minutes": {"type": "number", "description": "Minutes from now until wakeup (e.g. 15, 60)."},
+                "due_in_minutes": {"type": "number", "description": "Minutes from now until first wakeup (e.g. 15, 60)."},
                 "due_at": {"type": "string", "description": "ISO-8601 timestamp or Unix seconds for wakeup."},
-                "on_event": {
-                    "type": "object",
-                    "description": "Optional event matcher (source, event_type, contains, regex, field, all/any/not).",
-                },
+                "repeat_every_minutes": {"type": "number", "description": "Optional recurring cadence in minutes."},
+                "max_runs": {"type": "integer", "description": "Maximum number of recurring wakeups (default 6 when repeating)."},
+                "expires_in_minutes": {"type": "number", "description": "Optional expiration horizon in minutes."},
+                "on_event": {"type": "object", "description": "Optional event matcher to wake on incoming event."},
+                "until_event": {"type": "object", "description": "Optional stop condition that auto-completes a recurring intention."},
                 "dedupe_key": {"type": "string", "description": "Optional key to update an existing pending intention instead of duplicating."},
                 "context": {"type": "string", "description": "Brief extra state to carry into the future wakeup."},
                 "session_key": {"type": "string", "description": "Optional target session key (defaults to current chat)."},
@@ -146,13 +161,13 @@ def register_reflex_tools(
     ctx.register_tool(
         name="list_intentions",
         toolset="reflex",
-        description="List your self-scheduled intentions (pending, triggered, cancelled, or all).",
+        description="List your self-scheduled intentions (pending, triggered, completed, cancelled, or all).",
         schema={
             "type": "object",
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["pending", "triggered", "cancelled", "all"],
+                    "enum": ["pending", "triggered", "completed", "cancelled", "all"],
                     "default": "pending",
                 }
             },
@@ -179,7 +194,7 @@ def register_reflex_tools(
         toolset="reflex",
         description=(
             "Inspect or manage 0-token local Behavior Tree reflex rules (list, upsert, toggle, delete). "
-            "Rules filter or route incoming events locally before waking the LLM."
+            "Supports ignore, annotate, notify, wake, coalesce, and 0-token local check actions."
         ),
         schema={
             "type": "object",
@@ -187,10 +202,11 @@ def register_reflex_tools(
                 "op": {"type": "string", "enum": ["list", "upsert", "toggle", "delete"], "default": "list"},
                 "id": {"type": "string"},
                 "name": {"type": "string"},
-                "action": {"type": "string", "enum": ["ignore", "annotate", "wake", "notify"]},
+                "action": {"type": "string", "enum": ["ignore", "annotate", "wake", "notify", "coalesce", "check"]},
                 "enabled": {"type": "boolean"},
                 "priority": {"type": "integer"},
                 "when": {"type": "object"},
+                "check": {"type": "object", "description": "0-token probe spec for action='check' (kind: http|file|cmd)."},
                 "note": {"type": "string"},
                 "cooldown_s": {"type": "integer"},
             },
